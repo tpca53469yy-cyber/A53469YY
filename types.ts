@@ -41,6 +41,9 @@ export interface Transaction {
   reason: string;
   timestamp: number;
   spec?: string; // 新增：規格紀錄
+  slipNo?: string;     // 領用單號
+  itemType?: ItemType; // 領用當時的分類
+  unit?: string;       // 領用當時的單位
 }
 
 export interface DashboardStats {

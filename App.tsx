@@ -143,7 +143,7 @@ const App: React.FC = () => {
     }
   }, [items, logs, isLoaded]);
 
-  const syncToCloud = async (currentItems, currentLogs) => {
+  const postToCloud = async (currentItems: InventoryItem[], currentLogs: Transaction[]) => {
   if (!gasUrl) return;
   setSyncStatus('syncing');
   try {
@@ -162,6 +162,12 @@ const App: React.FC = () => {
     window.alert('❌ 雲端同步失敗（網路或連線問題），請檢查網路後重試。');
   }
 };
+
+  // 上傳依操作順序逐一送出，避免較早的舊資料較晚抵達而蓋掉新資料
+  const syncQueue = useRef<Promise<void>>(Promise.resolve());
+  const syncToCloud = (currentItems: InventoryItem[], currentLogs: Transaction[]) => {
+    syncQueue.current = syncQueue.current.then(() => postToCloud(currentItems, currentLogs));
+  };
 
   const fetchFromCloud = async () => {
   if (!gasUrl) return;
@@ -216,23 +222,24 @@ const App: React.FC = () => {
 
   const generateId = () => `TX-${Date.now().toString().slice(-6)}`;
 
-  const handleFinalPrint = () => {
-    if (!lastTransactionBatch) return;
-    const date = new Date(lastTransactionBatch.timestamp);
-    const isEquip = lastTransactionBatch.items.some(it => it.itemType === 'EQUIPMENT');
-    const isConsum = !isEquip || lastTransactionBatch.items.every(it => it.itemType === 'CONSUMABLE');
+  // 列印指定的單據（資料直接傳入，避免讀到前一次的狀態）
+  const handleFinalPrint = (batch = lastTransactionBatch) => {
+    if (!batch) return;
+    const date = new Date(batch.timestamp);
+    const isEquip = batch.items.some(it => it.itemType === 'EQUIPMENT');
+    const isConsum = !isEquip || batch.items.every(it => it.itemType === 'CONSUMABLE');
 
-    const rows = lastTransactionBatch.items.map(item => `
+    const rows = batch.items.map(item => `
       <tr>
         <td style="text-align:center; padding: 12px; border: 1.5px solid #000000; font-size: 14pt; color: #000000 !important; font-weight: normal;">${item.name}</td>
         <td style="text-align:center; border: 1.5px solid #000000; font-size: 13pt; color: #000000 !important; font-weight: normal;">${item.spec || ''}</td>
         <td style="text-align:center; border: 1.5px solid #000000; font-size: 13pt; color: #000000 !important; font-weight: normal;">${item.unit}</td>
         <td style="text-align:center; font-size: 13pt; border: 1.5px solid #000000; color: #000000 !important; font-weight: normal;">${item.quantity}</td>
-        <td style="text-align:center; border: 1.5px solid #000000; font-size: 13pt; color: #000000 !important; font-weight: normal;">${lastTransactionBatch.reason || ''}</td>
+        <td style="text-align:center; border: 1.5px solid #000000; font-size: 13pt; color: #000000 !important; font-weight: normal;">${batch.reason || ''}</td>
       </tr>
     `).join('');
 
-    const emptyRowsCount = Math.max(0, 15 - lastTransactionBatch.items.length);
+    const emptyRowsCount = Math.max(0, 15 - batch.items.length);
     const emptyRows = Array(emptyRowsCount).fill(`
       <tr>
         <td style="height: 38px; border: 1.5px solid #000000;"></td>
@@ -248,7 +255,7 @@ const App: React.FC = () => {
     printWin.document.write(`
       <html>
         <head>
-          <title>物資領用單_${lastTransactionBatch.id}</title>
+          <title>物資領用單_${batch.id}</title>
           <style>
             @font-face { font-family: 'StandardKai'; src: local('標楷體'), local('DFKai-SB'), local('BiauKai'); }
             @page { margin: 0; }
@@ -311,15 +318,15 @@ const App: React.FC = () => {
           </style>
         </head>
         <body>
-          <div class="header-info">單號：${lastTransactionBatch.id}</div>
-          <div class="header-info">領用人：${lastTransactionBatch.person}</div>
+          <div class="header-info">單號：${batch.id}</div>
+          <div class="header-info">領用人：${batch.person}</div>
           <div class="title">台灣電力公司電力修護處南部分處</div>
           <div class="checkbox-section">
             <div><span class="box">${isEquip ? 'V' : ''}</span>安全衛生設備借用單</div>
             <div><span class="box">${isConsum ? 'V' : ''}</span>安全衛生類消耗品領用單</div>
           </div>
           <div class="dept-line">
-            <div>部 門：<span class="underline">${lastTransactionBatch.dept}</span></div>
+            <div>部 門：<span class="underline">${batch.dept}</span></div>
             <div>中華民國 ${date.getFullYear() - 1911} 年 ${date.getMonth() + 1} 月 ${date.getDate()} 日</div>
           </div>
           <table>
@@ -367,6 +374,32 @@ const App: React.FC = () => {
       </html>
     `);
     printWin.document.close();
+  };
+
+  // 補印：同一次領用（時間、部門、人員相同）合併成一張單
+  const reprintSlip = (log: Transaction) => {
+    const sameSlip = logs.filter(l => l.type === 'OUT' && l.timestamp === log.timestamp && l.dept === log.dept && l.person === log.person);
+    handleFinalPrint({
+      // 舊紀錄沒有存原單號，沿用原本的替代編號
+      id: log.slipNo || sameSlip[0].id.split('-')[1] || sameSlip[0].id,
+      dept: log.dept,
+      person: log.person,
+      reason: log.reason,
+      timestamp: log.timestamp,
+      items: sameSlip.map(l => {
+        const current = items.find(i => i.id === l.itemId);
+        return { itemId: l.itemId, name: l.itemName, spec: l.spec || '', quantity: l.quantity, unit: l.unit || current?.unit || '個', itemType: l.itemType || current?.itemType || 'CONSUMABLE' };
+      })
+    });
+  };
+
+  // 庫存檢查：數量須為正整數；領用時不得超過現有庫存
+  const checkQuantity = (itemId: string, name: string, qty: number): string => {
+    if (!Number.isInteger(qty) || qty <= 0) return `「${name}」的數量須為大於 0 的整數。`;
+    const target = items.find(i => i.id === itemId);
+    if (!target) return `「${name}」已不在清冊中，請從清單移除。`;
+    if (issuanceMode === 'OUT' && qty > Number(target.quantity)) return `「${name}」庫存只有 ${target.quantity}，清單合計 ${qty}，不足領用。`;
+    return '';
   };
 
   const stats = useMemo(() => {
@@ -417,8 +450,7 @@ const App: React.FC = () => {
 
   const filteredIssuanceItems = useMemo(() => {
     const matched = items.filter(i => i.itemGroup === issuanceGroup && (i.name.toLowerCase().includes(issuanceSearch.toLowerCase()) || i.spec.toLowerCase().includes(issuanceSearch.toLowerCase())));
-    const limit = issuanceGroup === 'MEDICINE' ? 50 : 15;
-    return matched.slice(0, limit);
+    return matched;
   }, [items, issuanceGroup, issuanceSearch]);
 
   const frequentItems = useMemo(() => {
@@ -569,7 +601,7 @@ const App: React.FC = () => {
                   </div>
                 </div>
                 <div><label className="text-xs font-black text-slate-500">操作數量</label><input type="number" min="1" className="w-full p-4 rounded-xl mt-2 text-xl font-bold" value={inputQty} onChange={e=>setInputQty(e.target.value)}/></div>
-                <button onClick={()=>{ if(!selectedItemId) return; const target = items.find(i=>i.id===selectedItemId); if(!target) return; setBasket(prev => [...prev, { itemId: target.id, name: target.name, quantity: Number(inputQty), unit: target.unit, spec: target.spec, itemType: target.itemType }]); setSelectedItemId(''); setIssuanceSearch(''); }} disabled={!selectedItemId} className={`w-full py-5 rounded-2xl font-black text-xl shadow-lg transition-all ${!selectedItemId ? 'bg-slate-200 text-slate-400' : 'bg-slate-900 text-white hover:bg-black'}`}>加入領用清單</button>
+                <button onClick={()=>{ if(!selectedItemId) return; const target = items.find(i=>i.id===selectedItemId); if(!target) return; const already = basket.filter(x => x.itemId === target.id).reduce((n, x) => n + x.quantity, 0); const qty = Number(inputQty); const problem = (!Number.isInteger(qty) || qty <= 0) ? checkQuantity(target.id, target.name, qty) : checkQuantity(target.id, target.name, already + qty); if (problem) { window.alert('❌ ' + problem); return; } setBasket(prev => [...prev, { itemId: target.id, name: target.name, quantity: Number(inputQty), unit: target.unit, spec: target.spec, itemType: target.itemType }]); setSelectedItemId(''); setIssuanceSearch(''); }} disabled={!selectedItemId} className={`w-full py-5 rounded-2xl font-black text-xl shadow-lg transition-all ${!selectedItemId ? 'bg-slate-200 text-slate-400' : 'bg-slate-900 text-white hover:bg-black'}`}>加入領用清單</button>
               </div>
             </div>
             
@@ -588,20 +620,27 @@ const App: React.FC = () => {
                 </div>
               )}
               <button onClick={() => {
+                // 送出前依目前庫存再檢查一次（清單建立後庫存可能已變動）
+                for (const b of basket) {
+                  const total = basket.filter(x => x.itemId === b.itemId).reduce((n, x) => n + x.quantity, 0);
+                  const problem = checkQuantity(b.itemId, b.name, total);
+                  if (problem) { window.alert('❌ ' + problem); return; }
+                }
                 const ts = Date.now();
+                const slipNo = generateId();
                 const updatedItems = [...items];
                 const newLogs: Transaction[] = [];
                 basket.forEach(b => {
                   const idx = updatedItems.findIndex(i => i.id === b.itemId);
                   if (idx !== -1) {
-                    updatedItems[idx] = { ...updatedItems[idx], quantity: issuanceMode === 'OUT' ? updatedItems[idx].quantity - b.quantity : updatedItems[idx].quantity + b.quantity, lastUpdated: ts };
-                    newLogs.push({ id: generateId()+Math.random().toString(36).substr(2,4), itemId: b.itemId, itemName: b.name, spec: b.spec, type: issuanceMode, quantity: b.quantity, person: inputPerson || '領用人', dept: issuanceMode === 'OUT' ? selectedDept : '修護處南部分處', reason: inputReason || '工安領用', timestamp: ts });
+                    updatedItems[idx] = { ...updatedItems[idx], quantity: issuanceMode === 'OUT' ? Number(updatedItems[idx].quantity) - b.quantity : Number(updatedItems[idx].quantity) + b.quantity, lastUpdated: ts };
+                    newLogs.push({ id: generateId()+Math.random().toString(36).substr(2,4), itemId: b.itemId, itemName: b.name, spec: b.spec, type: issuanceMode, quantity: b.quantity, person: inputPerson || '領用人', dept: issuanceMode === 'OUT' ? selectedDept : '修護處南部分處', reason: inputReason || '工安領用', timestamp: ts, slipNo, itemType: b.itemType, unit: b.unit });
                   }
                 });
                 setItems(updatedItems);
                 setLogs([...newLogs, ...logs]);
                 if (issuanceMode === 'OUT') {
-                  setLastTransactionBatch({ id: generateId(), dept: selectedDept, person: inputPerson || '領用人', reason: inputReason, items: [...basket], timestamp: ts });
+                  setLastTransactionBatch({ id: slipNo, dept: selectedDept, person: inputPerson || '領用人', reason: inputReason, items: [...basket], timestamp: ts });
                   setShowPrintModal(true);
                 } else { window.alert('✅ 入庫完成！'); }
                 setBasket([]); setInputPerson(''); setInputReason('');
@@ -626,7 +665,7 @@ const App: React.FC = () => {
                     <td className="px-8 py-5 font-bold text-slate-700">{log.dept}<br/><span className="text-[10px] text-slate-400">{log.person}</span></td>
                     <td className="px-8 py-5 text-right">
                       {log.type === 'OUT' && (
-                        <button onClick={() => { setLastTransactionBatch({ id: log.id.split('-')[1] || log.id, dept: log.dept, person: log.person, reason: log.reason, items: [{ itemId: log.itemId, name: log.itemName, spec: log.spec || '', quantity: log.quantity, unit: items.find(i=>i.id===log.itemId)?.unit || '個', itemType: 'CONSUMABLE' }], timestamp: log.timestamp }); handleFinalPrint(); }} className="p-2 text-slate-400 hover:text-blue-600"><Printer size={18}/></button>
+                        <button onClick={() => reprintSlip(log)} className="p-2 text-slate-400 hover:text-blue-600"><Printer size={18}/></button>
                       )}
                     </td>
                   </tr>
@@ -643,9 +682,11 @@ const App: React.FC = () => {
                 e.preventDefault(); const fd = new FormData(e.currentTarget);
                 const data = { name: fd.get('name') as string, itemType: fd.get('itemType') as ItemType, unit: fd.get('unit') as string, spec: fd.get('spec') as string, purchaseDate: fd.get('purchaseDate') as string, expiryDate: fd.get('expiryDate') as string, quantity: Number(fd.get('quantity')), minStock: Number(fd.get('minStock')), };
                 const ts = Date.now();
-                if (editTarget) { setItems(items.map(i => i.id === editTarget.id ? { ...editTarget, ...data, lastUpdated: ts } : i)); setEditTarget(null); }
-                else { setItems([...items, { id: generateId()+Math.random().toString(36).substr(2,4), ...data, itemGroup: activeTab === 'medicine' ? 'MEDICINE' : 'INVENTORY', category: Category.OTHER, description: '', lastUpdated: ts }]); setShowAddModal(false); }
-                syncToCloud(items, logs);
+                let nextItems: InventoryItem[];
+                if (editTarget) { nextItems = items.map(i => i.id === editTarget.id ? { ...editTarget, ...data, lastUpdated: ts } : i); setEditTarget(null); }
+                else { nextItems = [...items, { id: generateId()+Math.random().toString(36).substr(2,4), ...data, itemGroup: activeTab === 'medicine' ? 'MEDICINE' : 'INVENTORY', category: Category.OTHER, description: '', lastUpdated: ts }]; setShowAddModal(false); }
+                setItems(nextItems);
+                syncToCloud(nextItems, logs);
               }}>
                 <h3 className="text-2xl font-black mb-4">{editTarget ? '編輯項目' : '新增項目'}</h3>
                 <div><label className="text-xs font-black text-slate-500 uppercase">名稱</label><input name="name" type="text" required className="w-full p-4 rounded-xl mt-2 font-bold" defaultValue={editTarget?.name} /></div>
@@ -655,8 +696,8 @@ const App: React.FC = () => {
                 </div>
                 <div className="grid grid-cols-3 gap-6">
                   <div><label className="text-xs font-black text-slate-500">單位</label><input name="unit" type="text" className="w-full p-4 rounded-xl mt-2 font-bold" defaultValue={editTarget?.unit || '個'} /></div>
-                  <div><label className="text-xs font-black text-slate-500">庫存</label><input name="quantity" type="number" required className="w-full p-4 rounded-xl mt-2 font-bold" defaultValue={editTarget?.quantity || 0} /></div>
-                  <div><label className="text-xs font-black text-slate-500">警戒</label><input name="minStock" type="number" required className="w-full p-4 rounded-xl mt-2 font-bold" defaultValue={editTarget?.minStock || 5} /></div>
+                  <div><label className="text-xs font-black text-slate-500">庫存</label><input name="quantity" type="number" required className="w-full p-4 rounded-xl mt-2 font-bold" min="0" step="1" defaultValue={editTarget?.quantity ?? 0} /></div>
+                  <div><label className="text-xs font-black text-slate-500">警戒</label><input name="minStock" type="number" required className="w-full p-4 rounded-xl mt-2 font-bold" min="0" step="1" defaultValue={editTarget?.minStock ?? 5} /></div>
                 </div>
                 {(activeTab === 'medicine' || editTarget?.itemGroup === 'MEDICINE') && (
                   <div className="grid grid-cols-2 gap-6">
@@ -677,7 +718,7 @@ const App: React.FC = () => {
               <div className="p-8 flex justify-between items-center border-b bg-white relative z-10 shadow-sm">
                 <div className="flex items-center gap-4"><CheckCircle2 className="text-emerald-500" size={40}/><h3 className="font-black text-2xl text-black">領用單生成成功</h3></div>
                 <div className="flex gap-4">
-                  <button onClick={handleFinalPrint} className="bg-blue-600 text-white px-8 py-4 rounded-2xl font-black text-xl shadow-xl flex items-center gap-2 hover:bg-blue-700 active:scale-95 transition-all"><Printer size={24}/> 列印領用單 (純黑極清)</button>
+                  <button onClick={() => handleFinalPrint()} className="bg-blue-600 text-white px-8 py-4 rounded-2xl font-black text-xl shadow-xl flex items-center gap-2 hover:bg-blue-700 active:scale-95 transition-all"><Printer size={24}/> 列印領用單 (純黑極清)</button>
                   <button onClick={()=>setShowPrintModal(false)} className="p-4 bg-slate-100 rounded-2xl text-black hover:bg-slate-200"><X size={32}/></button>
                 </div>
               </div>
@@ -710,7 +751,7 @@ const App: React.FC = () => {
           <div className="fixed inset-0 bg-slate-900/90 flex items-center justify-center p-4 z-[400] animate-in fade-in">
             <div className="bg-white p-10 rounded-3xl text-center max-w-sm shadow-2xl">
               <h3 className="text-2xl font-black mb-4 text-black">確定刪除「{deleteTarget.name}」？</h3>
-              <button onClick={()=>{ setItems(items.filter(i => i.id !== deleteTarget.id)); setDeleteTarget(null); }} className="w-full py-4 bg-red-600 text-white rounded-xl font-black mb-2 shadow-lg">確認刪除</button>
+              <button onClick={()=>{ const nextItems = items.filter(i => i.id !== deleteTarget.id); setItems(nextItems); setDeleteTarget(null); syncToCloud(nextItems, logs); }} className="w-full py-4 bg-red-600 text-white rounded-xl font-black mb-2 shadow-lg">確認刪除</button>
               <button onClick={()=>setDeleteTarget(null)} className="w-full py-4 text-slate-400 font-bold hover:text-black">取消</button>
             </div>
           </div>
